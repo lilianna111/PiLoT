@@ -96,9 +96,57 @@ def load_poses(pose_file, origin = None):
                 render_T_w2c = Pose.from_Rt(render_T_w2c[:3, :3], render_T_w2c[:3, 3])
                 pose_dict[name]['T_w2c'] = render_T_w2c.to_flat()
     return pose_dict
-def process_map_crop(pose_data, name, 
-                     map_data_pack,      # 包含 dsm_data, dom_data 等的大礼包
-                     paths_pack):        # 包含输出路径
+
+# --- 核心函数：支持 NPY 的同步旋转与裁剪 ---
+
+def apply_transform_to_npy(npy_data, M, new_size, x_min, y_min, target_w, target_h):
+    """
+    对 (H, W, 3) 的 NPY 数据进行旋转和裁剪，保持与图像像素对齐
+    """
+    # 1. 旋转 (使用 INTER_NEAREST 保证坐标数值不被插值改变)
+    rotated_npy = cv2.warpAffine(npy_data, M, new_size, flags=cv2.INTER_NEAREST, borderValue=0)
+    # 2. 裁剪
+    cropped_npy = rotated_npy[y_min:y_min + target_h, x_min:x_min + target_w]
+    return cropped_npy
+
+def rotate_all_with_mask(image, npy_data, angle, mask=None, crop_padding=0):
+    """
+    同步旋转图像、NPY 和 Mask，并根据有效区域裁边
+    """
+    h, w = image.shape[:2]
+    center = (w // 2, h // 2)
+    new_w = int(h * abs(np.sin(np.radians(angle))) + w * abs(np.cos(np.radians(angle))))
+    new_h = int(w * abs(np.sin(np.radians(angle))) + h * abs(np.cos(np.radians(angle))))
+    
+    # 构造旋转矩阵
+    M = cv2.getRotationMatrix2D(center, angle, 1.0)
+    M[0, 2] += (new_w - w) // 2
+    M[1, 2] += (new_h - h) // 2
+    
+    # 1. 旋转图像
+    rotated_img = cv2.warpAffine(image, M, (new_w, new_h), flags=cv2.INTER_LINEAR)
+    
+    # 2. 旋转 Mask 并确定裁剪边界
+    if mask is not None:
+        rotated_mask = cv2.warpAffine(mask, M, (new_w, new_h), flags=cv2.INTER_NEAREST, borderValue=0)
+        ys, xs = np.where(rotated_mask > 0)
+        if len(xs) > 0:
+            # 这里的 crop_padding 设为 0 可以最大限度去掉边缘
+            x_min, x_max = max(int(xs.min()) - crop_padding, 0), min(int(xs.max()) + crop_padding + 1, new_w)
+            y_min, y_max = max(int(ys.min()) - crop_padding, 0), min(int(ys.max()) + crop_padding + 1, new_h)
+            
+            # 执行裁剪
+            final_img = rotated_img[y_min:y_max, x_min:x_max]
+            final_mask = rotated_mask[y_min:y_max, x_min:x_max]
+            
+            # 3. 同步处理 NPY
+            final_npy = apply_transform_to_npy(npy_data, M, (new_w, new_h), x_min, y_min, 
+                                               final_img.shape[1], final_img.shape[0])
+            
+            return final_img, final_npy, final_mask
+            
+    return rotated_img, None, None
+def process_map_crop(ref_DSM_path, pose_data, ref_npy_path, name, map_data_pack, paths_pack, ray_area, ray_area_minZ):        # 包含输出路径
     """
     单帧处理函数：只负责计算和裁剪，不负责加载大地图
     """
@@ -112,20 +160,38 @@ def process_map_crop(pose_data, name,
     
     # 3. 执行裁剪 (Crop map)
     # 这一步会把图片保存到硬盘
-    data = generate_ref_map(
-        query_intrinsics_dict, 
-        query_prior_poses_dict, 
-        name, 
-        area_minZ, 
-        dsm_data, 
-        dsm_trans, 
-        dom_data, 
-        ref_rgb_path, 
-        ref_depth_path,
-        crop_padding=2, 
-        debug=True
-    )
-    print("✅ process_map_crop Ended! data:", data)
+    # data = generate_ref_map(
+    #     ref_DSM_path, pose_data,
+    #     ref_npy_path, geotransform,
+    #     query_intrinsics_dict, 
+    #     query_prior_poses_dict, 
+    #     name, 
+    #     area_minZ, 
+    #     dsm_data, 
+    #     dsm_trans, 
+    #     dom_data, 
+    #     ref_rgb_path, 
+    #     ref_depth_path,
+    #     ray_area,
+    #     ray_area_minZ,
+    #     crop_padding=0, 
+    #     debug=False
+    # )
+    data = generate_ref_map(name, query_intrinsics_dict, query_prior_poses_dict, area_minZ, dsm_data, dsm_trans, dom_data, 
+    ref_rgb_path, ref_depth_path, debug=False, crop_vis_save_path=None, test_ratio=None, use_bbox=True)
+
+    # 加载 Stage 1 生成的文件
+    img_aabb = cv2.imread(os.path.join(ref_rgb_path, f"{name}_bbox_dom.jpg"))
+    mask_aabb = cv2.imread(os.path.join(ref_rgb_path, f"{name}_bbox_dom_mask.png"), cv2.IMREAD_GRAYSCALE)
+    npy_aabb = np.load(os.path.join(ref_rgb_path, f"{name}_bbox_dom.npy")) # 注意加载正确路径
+
+    yaw_angle = osg_dict[0]
+
+    # 执行同步变换 (padding设为0以减少边框)
+    final_img, final_npy, final_mask = rotate_all_with_mask(img_aabb, npy_aabb, yaw_angle, mask=mask_aabb, crop_padding=0)
+
+    return final_img, final_npy, final_mask
+    # print("✅ process_map_crop Ended! data:", data)
 
 class DualProcessTask:        
     def __init__(self, config, init_euler = None, init_trans = None, name = None):
@@ -152,14 +218,30 @@ class DualProcessTask:
         self.refine_conf = default_confs['refine']
         self.mul = self.refine_conf['mul']
         # self.estimated_pose = os.path.join(folder_path, 'estimation', 'FPVLoc@'+output_name +'.txt') #'FPVLoc@'+ dataset_name +'.txt'
-        output_folder = "/home/amax/Documents/datasets/outputs/FPVLoc"
+        # output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth"
+        output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth_angle_crop_1"
+        # output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth_weixing"
+        if not os.path.exists(output_folder):
+            os.makedirs(output_folder)
+        pre_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/output/test"
+        depth_txt_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/depth_1"
+        angle_txt_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/angle"
         # output_folder = "outputs"
         self.outputs = os.path.join(output_folder, output_name)
+        self.pre_path = os.path.join(pre_path, output_name)
+        self.depth_txt_path = os.path.join(depth_txt_folder, output_name + ".txt")
+        self.angle_txt_path = os.path.join(angle_txt_folder, output_name + ".txt")
         if not os.path.exists(self.outputs):
             os.makedirs(self.outputs)
         else:
             shutil.rmtree(self.outputs)
             os.makedirs(self.outputs)
+        if not os.path.exists(self.pre_path):
+            os.makedirs(self.pre_path)
+        else:
+            shutil.rmtree(self.pre_path)
+            os.makedirs(self.pre_path)
+            
         self.estimated_pose = os.path.join(output_folder, output_name +'.txt') #'FPVLoc@'+ dataset_name +'.txt'
         
         self.gt_pose = os.path.join(folder_path, 'poses', dataset_name +'.txt') #
@@ -215,19 +297,35 @@ class DualProcessTask:
         import torch
         print("✅ Rendering Worker Started! pid:", os.getpid())
         # === 1. 配置路径 ===
-        ref_DSM_path = "/home/amax/Documents/datasets/DSM/feicuiwan/fcw_hangtian_DSM.tif"
-        ref_DOM_path = "/home/amax/Documents/datasets/DSM/feicuiwan/fcw_hangtian_DOM.tif"
-        ref_npy_path = "/home/amax/Documents/datasets/DSM/feicuiwan/fcw_hangtian.npy"
+        # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/fcw_hangtian_DOM.tif"
+        # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/hangtianDSM.tif"
+        # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/feicuiwan_mix.npy"
+        # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/fcw_hangtian_DOM.tif"
+        # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/fcw_hangtian_DSM.tif"
+        # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/feicuiwan.npy"
+        # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/hangtianDOM.tif"
+        # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/hangtianDSM.tif"
+        # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/hangtian.npy"
+        # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/hangtianDOM.tif"
+        # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/fcw_hangtian_DSM.tif"
+        # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/feicuiwan_mix.npy"
+        ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_ortho_merge.tif"
+        ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
+        ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3.npy"
         if not os.path.exists(ref_DSM_path):
             raise FileNotFoundError(f"找不到文件: {ref_DSM_path}")
         # 输出路径指向 worker 的 output
-        ref_rgb_path = self.outputs 
-        ref_depth_path = self.outputs
+        
+        ref_rgb_path = self.pre_path
+        ref_depth_path = self.pre_path
         paths_pack = (ref_rgb_path, ref_depth_path)
 
         # === 2. 初始化地图 (只做一次) ===
         logging.info(f"Loading Map from {ref_DOM_path}...")
         map_data_pack = read_DSM_config(ref_DSM_path, ref_DOM_path, ref_npy_path)
+        ray_area = np.load(ref_npy_path)
+        ray_area_minZ = np.ma.masked_values(ray_area, -9999).min()
+        print("ray_area_minZ: ", ray_area_minZ)
         logging.info("Map Loaded Successfully.")
 
         idx = 0
@@ -250,33 +348,38 @@ class DualProcessTask:
             name = str(idx)
 
             t0 = time.perf_counter()
+            tt0 = time.time()
             try:
-                _ = process_map_crop(
+                final_img, final_npy, final_mask = process_map_crop(
+                    ref_DSM_path,
                     pose_data, 
+                    ref_npy_path, 
                     name, 
                     map_data_pack, 
-                    paths_pack
+                    paths_pack,
+                    ray_area,
+                    ray_area_minZ
                 )
             except Exception as exc:
                 logging.error(f"process_map_crop 失败 name={name}: {exc}")
                 continue
+            tt1 = time.time()
 
-            img_file = os.path.join(ref_rgb_path, f'{name}_dom.png')
-            npy_file = os.path.join(ref_depth_path, f'{name}_dsm.npy')
-            if (not os.path.exists(img_file)) or (not os.path.exists(npy_file)):
-                logging.error(f"裁剪结果缺失: {img_file} or {npy_file}")
+            if final_img is None or final_npy is None or final_mask is None:
+                logging.error(f"裁剪结果为空 name={name}")
                 continue
-
-            color = cv2.imread(img_file, cv2.IMREAD_COLOR)
-            if color is None:
-                logging.error(f"读取裁剪 RGB 失败: {img_file}")
+            # 使用返回值：final_img 按 OpenCV 为 BGR，转 RGB
+            color = np.asarray(final_img)
+            if color.ndim == 3 and color.shape[-1] == 3:
+                color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
+            points3d = np.asarray(final_npy, dtype=np.float32)
+            # 有效区域以 final_mask 为准（squeeze 避免 (H,W,1) 导致索引错误）
+            valid_mask = np.asarray(final_mask, dtype=bool).squeeze()
+            if valid_mask.ndim != 2 or valid_mask.shape != color.shape[:2] or valid_mask.shape != points3d.shape[:2]:
+                logging.error(f"裁剪结果尺寸不一致 name={name}: img={color.shape}, npy={points3d.shape}, mask={valid_mask.shape}")
                 continue
-            color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)    #作用：将BGR格式转换为RGB格式
-
-            points3d = np.load(npy_file)
-            valid_mask = np.isfinite(points3d).all(axis=-1) & (points3d[..., 2] > 0)    #valid_mask: 有效掩码，用于标识哪些点是有效的
             if not np.any(valid_mask):
-                logging.error(f"裁剪结果无有效3D点: {npy_file}")
+                logging.error(f"裁剪结果无有效区域( mask 全为假) name={name}")
                 continue
 
             # --- 对齐参考尺寸到渲染相机分辨率（保证与 query 一致） ---
@@ -286,14 +389,11 @@ class DualProcessTask:
             for ch in range(3):
                 pts_resized.append(cv2.resize(points3d[..., ch], (target_w, target_h), interpolation=cv2.INTER_LINEAR))
             points3d = np.stack(pts_resized, axis=-1).astype(np.float32)
-            resize_save_path = os.path.join(self.outputs, f'{name}_1_resized.png')
-            # 注意：内存中是RGB，OpenCV保存需要BGR，否则颜色错误
-            cv2.imwrite(resize_save_path, cv2.cvtColor(color, cv2.COLOR_RGB2BGR))
-            logging.info(f"Saved resized image: {resize_save_path}")
-
-            # padding 到 16 的倍数，使用复制边界避免 0 值；同步处理有效掩码
+            # mask 有效区域同步 resize（最近邻保持二值）
             mask = valid_mask.astype(np.uint8)
             mask = cv2.resize(mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+
+            # padding 到 16 的倍数，使用复制边界；只对 mask 有效区域内的数据有意义
             if self.padding:
                 pad_h = (16 - target_h % 16) % 16
                 pad_w = (16 - target_w % 16) % 16
@@ -304,16 +404,15 @@ class DualProcessTask:
                     for ch in range(3):
                         points3d_ch.append(cv2.copyMakeBorder(points3d[..., ch], 0, pad_h, 0, pad_w, cv2.BORDER_REPLICATE))
                     points3d = np.stack(points3d_ch, axis=-1)
-            pad_path = "/home/amax/Documents/datasets/output/test"
+            pad_path = self.outputs
             padded_save_path = os.path.join(pad_path, f'{name}.png')
             cv2.imwrite(padded_save_path, cv2.cvtColor(color, cv2.COLOR_RGB2BGR))
-            logging.info(f"Saved padded image: {padded_save_path}")
             mask = mask.astype(bool)
 
-            # 预先采样 3D 点（避免后端再随机），只保留有效点
+            # 只在 mask 有效区域内采样 3D 点
             points_valid = points3d[mask]
             if points_valid.shape[0] == 0:
-                logging.error(f"裁剪结果无有效3D点(经过padding/mask后): {npy_file}")
+                logging.error(f"裁剪结果无有效3D点(经过 resize/padding 后 mask 内无点) name={name}")
                 continue
             sample_num = min(500, points_valid.shape[0])
             sel = np.random.choice(points_valid.shape[0], sample_num, replace=False)
@@ -321,24 +420,38 @@ class DualProcessTask:
             coords_all = np.argwhere(mask)  # (N,2) -> row, col on padded image
             coords_sampled = coords_all[sel]
 
-            # 保存调试信息：采样点的像素位置（padding 后）与图像尺寸
-            debug_npz = os.path.join(self.outputs, f'{name}_debug_samples.npz')
-            np.savez_compressed(
-                debug_npz,
-                coords_sampled=coords_sampled,
-                img_shape=color.shape[:2],
-                sample_num=sample_num
-            )
-            logging.info(f"Saved sampled coords: {debug_npz}, head={coords_sampled[:5].tolist()}")
+            p2d_r_np = np.stack([coords_sampled[:, 1], coords_sampled[:, 0]], axis=1).astype(np.float32)
+            
+            visible_r_np = np.ones((sample_num,), dtype=bool)
+
+            # 转 Tensor 并增加维度 (1, 1, N, 2)
+            # 这一步在 Worker 里做，传给 Queue 
+            p2d_r = torch.from_numpy(p2d_r_np).view(1, 1, -1, 2)
+            visible_r = torch.from_numpy(visible_r_np).view(1, 1, -1)
+
+            tt2 = time.time()
+            # print(f"p2d_r 耗时: {tt2-tt1} 秒")
+            
+            # # 保存调试信息：采样点的像素位置（padding 后）与图像尺寸
+            # debug_npz = os.path.join(self.outputs, f'{name}_debug_samples.npz')
+            # np.savez_compressed(
+            #     debug_npz,
+            #     coords_sampled=coords_sampled,
+            #     img_shape=color.shape[:2],
+            #     sample_num=sample_num,
+            #     p2d_r=p2d_r,
+            #     visible_r=visible_r
+            # )
+            # logging.info(f"Saved sampled coords: {debug_npz}, head={coords_sampled[:5].tolist()}")
 
             t_render = (time.perf_counter() - t0) * 1e3  # ms
             fps_log_every += 1
-            if fps_log_every % 30 == 0:
-                logging.info("crop: %.2f ms", t_render)
+            # if fps_log_every % 30 == 0:
+            #     logging.info("crop: %.2f ms", t_render)
 
             try:
-                # 将裁剪得到的 RGB 与采样后的 3D 点（EPSG:4547）及原始位姿送入队列
-                self.task_q.put((color, points_sampled, euler, trans), timeout=1)
+                # p2d_r/visible_r 先不用于优化，改由后端重投影，避免尺度/内参错位
+                self.task_q.put((color, points_sampled, p2d_r, visible_r, euler, trans), timeout=1)
             except queue.Full:
                 break
             idx += 1
@@ -347,7 +460,7 @@ class DualProcessTask:
         self.task_q.put(None)
         self.task_q.close(); self.task_q.join_thread()
         self.pose_q.close(); self.pose_q.join_thread()
-        logging.info('Render/Crop process done')
+        # logging.info('Render/Crop process done')
     # ---------------- 定位线程 ----------------
     def localization_worker(self):
         from pixloc.localization import RenderLocalizer, SimpleTracker
@@ -356,31 +469,96 @@ class DualProcessTask:
         fps_log_every = 30
         flag = True
         last_euler, last_trans = None, None
+        # 读取 GT 深度列表（按行顺序对应帧序号）
+        depth_txt_path = self.depth_txt_path 
+        angle_txt_path = self.angle_txt_path
+        print(f"depth_txt_path: {depth_txt_path}")
+        print(f"angle_txt_path: {angle_txt_path}")
+        gt_depth_list = []
+        if os.path.exists(depth_txt_path):
+            with open(depth_txt_path, "r") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 2:
+                        try:
+                            gt_depth_list.append(float(parts[1]))
+                        except ValueError:
+                            logging.warning(f"无法解析深度值: {line.strip()}")
+            logging.info(f"已从 {depth_txt_path} 读取 {len(gt_depth_list)} 条深度数据")
+        else:
+            logging.error(f"未找到 GT 深度文件: {depth_txt_path}")
+        
+        # 读取 GT 角度列表（roll 和 pitch，按行顺序对应帧序号）
+        # 格式：图片名 roll pitch
+        # 例如：2_0.png 0.0 40.9
+        gt_roll_list = []
+        gt_pitch_list = []
+        if os.path.exists(angle_txt_path):
+            with open(angle_txt_path, "r") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 3:
+                        try:
+                            # parts[0] 是图片名，parts[1] 是 roll，parts[2] 是 pitch
+                            gt_roll_list.append(float(parts[1]))
+                            gt_pitch_list.append(float(parts[2]))
+                        except ValueError:
+                            logging.warning(f"无法解析角度值: {line.strip()}")
+            logging.info(f"已从 {angle_txt_path} 读取 {len(gt_roll_list)} 条角度数据")
+        else:
+            logging.warning(f"未找到 GT 角度文件: {angle_txt_path}，将不使用角度约束")
+        
+        warned_missing_depth = False
+        warned_missing_angle = False
         for idx, (img_path, img_tensor) in enumerate(zip(self.img_list, self.query_list)):
             # 1) 拿到渲染结果（阻塞）
             item = self.task_q.get()
             if item is None:        # 渲染端提前喊停
                 break
-            color, depth, render_euler, render_trans = item
+            color, depth, p2d_r, visible_r, render_euler, render_trans = item
             # 2) 反投影
             # t1 = time.time()
             if last_trans is None:
                 last_euler, last_trans = render_euler, render_trans
-            P3d, T_w2c_mod, T_init, dd = self.back_project(depth, render_euler, render_trans, last_euler, last_trans)
+            P3d, T_w2c_mod, T_init, dd, p2d_r_final, render_T_ecef = self.back_project(depth, p2d_r, render_euler, render_trans, last_euler, last_trans)
             # P3d, T_w2c_mod, T_init, dd = self.back_project(depth, render_euler, render_trans, render_euler, render_trans)
             
             # 控制传入优化的3D点规模，避免显存爆
-            max_pts_opt = 2000
-            if P3d.shape[0] > max_pts_opt:
-                perm = torch.randperm(P3d.shape[0], device=P3d.device)
-                keep = perm[:max_pts_opt]
-                P3d = P3d[keep]
+            # max_pts_opt = 2000
+            # if P3d.shape[0] > max_pts_opt:
+            #     perm = torch.randperm(P3d.shape[0], device=P3d.device)
+            #     keep = perm[:max_pts_opt]
+            #     P3d = P3d[keep]
 
             # t2 = time.time()
             # print('反投影耗时：', t2-t1)
-            print("P3d: ", P3d)
+            # print("P3d: ", P3d)
             t0 = time.time()
             # 2) 调用定位
+            ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
+            if idx < len(gt_depth_list):
+                gt_depth = gt_depth_list[idx]
+                # print(f"idx: {idx} ; gt_depth: {gt_depth}")
+            else:
+                gt_depth = None
+                if not warned_missing_depth:
+                    logging.warning(f"GT 深度数量({len(gt_depth_list)})少于图像数量({len(self.img_list)}), 后续帧将不使用 gt_depth")
+                    warned_missing_depth = True
+            
+            # 获取 GT 角度值
+            if idx < len(gt_roll_list) and idx < len(gt_pitch_list):
+                gt_roll = gt_roll_list[idx]
+                gt_pitch = gt_pitch_list[idx]
+                # print(f"idx: {idx} ; gt_roll: {gt_roll}° ; gt_pitch: {gt_pitch}°")
+            else:
+                gt_roll = None
+                gt_pitch = None
+                if not warned_missing_angle:
+                    logging.warning(f"GT 角度数量({len(gt_roll_list)})少于图像数量({len(self.img_list)}), 后续帧将不使用 gt_roll 和 gt_pitch")
+                    warned_missing_angle = True
+            current_n = p2d_r_final.shape[-2] # 获取过滤后的点数
+            visible_r_final = torch.ones((1, current_n), dtype=torch.bool, device=self.device)
+            ttt0 = time.time()
             ret = localizer.run_query(
                 img_path, self.query_camera, self.render_camera,
                 color,  # render_frame
@@ -388,7 +566,14 @@ class DualProcessTask:
                 render_T= T_w2c_mod,
                 Points_3D_ECEF = P3d,
                 query_resize_ratio = self.query_resize_ratio,
+                p2d_r=p2d_r_final,
+                visible_r=visible_r_final,
                 dd = dd,
+                gt_depth=gt_depth,
+                gt_roll=gt_roll,
+                gt_pitch=gt_pitch,
+                dsm_path=ref_DSM_path,
+                render_T_ecef=render_T_ecef,  # 新增：渲染帧的真实ECEF坐标
                 gt_pose_dict=self.gt_pose_dict,
                 last_frame_info = self.last_frame_info,
                 image_query = img_tensor
@@ -398,8 +583,11 @@ class DualProcessTask:
             # self.last_frame_info['euler_angles'] = ret['euler_angles']
             # self.last_frame_info['translation'] = ret['translation']
             # cv2.imwrite(f'{self.outputs}/{idx}_query.png', img_tensor)
-            if idx % fps_log_every == 0:
-                logging.info("loc %.2f ms", (time.time()-t0)*1e3)
+            tt3 = time.time()
+            # print(f"run_query 耗时: {tt3-ttt0} 秒")
+            # print(f"loc 耗时: {tt3-t0} 秒")
+            # if idx % fps_log_every == 0:
+            #     logging.info("loc %.2f ms", (time.time()-t0)*1e3)
             
             # 3) 把得到的新姿态塞回 pose_q，供下一帧渲染
             if idx < len(self.img_list)-1:
@@ -445,30 +633,51 @@ class DualProcessTask:
         self.localization_thread_instance.join()
         self.rendering_thread_instance.join()
 
-    def back_project(self, depth_frame, euler_angles, translation, query_euler_angles, query_translation, num_samples = 500, device = 'cuda'):
-        # 
-        if not torch.is_tensor(depth_frame):
-            depth = torch.as_tensor(depth_frame, device=device)
-        else:
-            depth = depth_frame.to(device)
+    def back_project(self, points_3d_input, p2d_r_input, euler_angles, translation, query_euler_angles, query_translation, num_samples = None, device = 'cuda'):
+        """
+        修改后的 back_project:
+        1. 不再进行随机采样 (不再生成 xs, ys)。
+        2. 直接接收之前选好的 3D 点 (points_3d_input)。
+        3. 调用 get_3D_samples_v3 进行坐标转换(EPSG->ECEF)、去中心化和位姿生成。
+        """
 
-        # 2) 把 T_render_in_ECEF_c2w 也转为 GPU tensor
+        # 1. 确保输入点在 GPU 上
+        if not torch.is_tensor(points_3d_input):
+            # 假设输入是 [N, 3]
+            points_3d = torch.as_tensor(points_3d_input, device=device, dtype=torch.float32)
+        else:
+            points_3d = points_3d_input.to(device)
+        if p2d_r_input is not None:
+            if not torch.is_tensor(p2d_r_input):
+                 p2d_r_input = torch.as_tensor(p2d_r_input, device=device)
+            else:
+                 p2d_r_input = p2d_r_input.to(device)
+
+
+        # 2. 转换渲染帧的位姿 (欧拉角 -> 旋转矩阵)
         T_render_in_ECEF_c2w = torch.as_tensor(
             euler_angles_to_matrix_ECEF(euler_angles, translation),
             device=device, dtype=torch.float32
-        )  # shape (4,4) 或 (3,4)
+        )
 
-        # 3) 生成随机像素坐标也用 torch
-        H, W = int(self.render_camera_osg[1]), int(self.render_camera_osg[0])
-        # [num_samples]
-        ys = torch.randint(0, H, size=(num_samples,), device=device)
-        xs = torch.randint(0, W, size=(num_samples,), device=device)
-        points2d = torch.stack((xs, ys), dim=1)  # (N,2)
-        Points_3D_ECEF, T_render_in_ECEF_w2c_modified, T_initial_pose_candidates, dd = get_3D_samples_v3(points2d, depth, T_render_in_ECEF_c2w, self.render_camera,  euler_angles, translation,  query_euler_angles, query_translation, origin = self.origin, num_init_pose=self.num_init_pose,mul = self.mul)
-        # if dd is not None:
-        #     self.dd = 
-        return Points_3D_ECEF, T_render_in_ECEF_w2c_modified, T_initial_pose_candidates, dd
+        # 3. 直接调用处理函数
+        # 注意：mkpts_r 传 None，因为我们不需要 2D 像素坐标来反投影了
+        # depth_mat 参数这里实际上传入的是 3D 点集
+        Points_3D_ECEF, T_render_in_ECEF_w2c_modified, T_initial_pose_candidates, dd, p2d_r_filtered, render_T_ecef = get_3D_samples_v3(
+            mkpts_r=p2d_r_input, 
+            depth_mat=points_3d, 
+            T_c2w=T_render_in_ECEF_c2w, 
+            camera=self.render_camera, 
+            euler_angles=euler_angles, 
+            translation=translation, 
+            query_euler_angles=query_euler_angles, 
+            query_translation=query_translation, 
+            origin=self.origin, 
+            num_init_pose=self.num_init_pose,
+            mul=self.mul
+        )
 
+        return Points_3D_ECEF, T_render_in_ECEF_w2c_modified, T_initial_pose_candidates, dd, p2d_r_filtered, render_T_ecef
     # 假设的计算位姿函数
     def calculate_pose(self, render_frame, points_3d):
         # 根据渲染图和3D点计算位姿
@@ -495,28 +704,28 @@ def parse_args():
     parser.add_argument(
         "-c", "--config",
         type=str,
-        default="configs/default.yaml",
+        default="configs/feicuiwan_m4t.yaml",
         help="配置文件路径"
     )
 
     parser.add_argument(
         "--name",
         type=str,
-        default="default_experiment",
+        default="0018_V",
         help="实验名称，用于日志标记"
     )
 
     parser.add_argument(
         "--init_euler",
         type=str,
-        default="[0.0, 0.0, 0.0]",
-        help="初始欧拉角（格式如：[25.0, 0.0, 314.9993]）"
+        default="[0.0, 37.1, -42.4]",
+        help="初始欧拉角（格式如：[roll, pitch, yaw]）"
     )
 
     parser.add_argument(
         "--init_trans",
         type=str,
-        default="[0.0, 0.0, 0.0]",
+        default="[112.999054, 28.290497, 157.509]",
         help="初始平移（格式如：[x, y, z]）"
     )
 

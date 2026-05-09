@@ -225,27 +225,7 @@ class LearnedOptimizer(BaseOptimizer):
             #对于每个样本，如果有效点（valid 为 True 的点）数量少于 10，就把对应的 failed 标记为 True。
             
             # compute the cost and aggregate the weights
-            # 分块求解：当角度+深度同时激活时，把 6×6 LM 系统拆成两个 3×3 独立求解：
-            #   旋转块 (H_proj_rr + H_angle_rr) → dω：角度约束旋转子空间
-            #   平移块 (H_proj_tt + H_depth_tt) → dt：深度约束平移子空间
-            # 两者正交，消除通过 H 耦合项相互干扰（特别是深度阻尼稀释角度的旋转修正）
-            use_block_solve = (
-                getattr(self.cost_fn, 'enable_angle_prior', False)
-                and getattr(self.cost_fn, 'enable_depth_prior', False)
-            )
-            if use_block_solve:
-                # g: [num_init_pose, 6, 1], H: [num_init_pose, 6, 6]
-                H_rr = H[:, :3, :3]   # 旋转-旋转块 [N, 3, 3]
-                H_tt = H[:, 3:, 3:]   # 平移-平移块 [N, 3, 3]
-                g_r = g[:, :3, :]     # 旋转梯度 [N, 3, 1]
-                g_t = g[:, 3:, :]     # 平移梯度 [N, 3, 1]
-                lambda_r = lambda_[:3] if (torch.is_tensor(lambda_) and lambda_.shape[-1] == 6) else lambda_
-                lambda_t = lambda_[3:] if (torch.is_tensor(lambda_) and lambda_.shape[-1] == 6) else lambda_
-                dw_bd = optimizer_step(g_r, H_rr, lambda_r, mask=~failed)  # [N, 3]
-                dt_bd = optimizer_step(g_t, H_tt, lambda_t, mask=~failed)  # [N, 3]
-                delta = torch.cat([dw_bd, dt_bd], dim=-1)                  # [N, 6]
-            else:
-                delta = optimizer_step(g, H, lambda_, mask=~failed)
+            delta = optimizer_step(g, H, lambda_, mask=~failed)
             # print(f"Step 3 - Optimizer step: {time.time() - st*art_time:.6f}s")
             # compute the pose update
             dw, dt = delta.split([3, 3], dim=-1)

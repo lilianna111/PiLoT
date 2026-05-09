@@ -96,6 +96,56 @@ def load_poses(pose_file, origin = None):
                 render_T_w2c = Pose.from_Rt(render_T_w2c[:3, :3], render_T_w2c[:3, 3])
                 pose_dict[name]['T_w2c'] = render_T_w2c.to_flat()
     return pose_dict
+
+# --- 核心函数：支持 NPY 的同步旋转与裁剪 ---
+
+def apply_transform_to_npy(npy_data, M, new_size, x_min, y_min, target_w, target_h):
+    """
+    对 (H, W, 3) 的 NPY 数据进行旋转和裁剪，保持与图像像素对齐
+    """
+    # 1. 旋转 (使用 INTER_NEAREST 保证坐标数值不被插值改变)
+    rotated_npy = cv2.warpAffine(npy_data, M, new_size, flags=cv2.INTER_NEAREST, borderValue=0)
+    # 2. 裁剪
+    cropped_npy = rotated_npy[y_min:y_min + target_h, x_min:x_min + target_w]
+    return cropped_npy
+
+def rotate_all_with_mask(image, npy_data, angle, mask=None, crop_padding=0):
+    """
+    同步旋转图像、NPY 和 Mask，并根据有效区域裁边
+    """
+    h, w = image.shape[:2]
+    center = (w // 2, h // 2)
+    new_w = int(h * abs(np.sin(np.radians(angle))) + w * abs(np.cos(np.radians(angle))))
+    new_h = int(w * abs(np.sin(np.radians(angle))) + h * abs(np.cos(np.radians(angle))))
+    
+    # 构造旋转矩阵
+    M = cv2.getRotationMatrix2D(center, angle, 1.0)
+    M[0, 2] += (new_w - w) // 2
+    M[1, 2] += (new_h - h) // 2
+    
+    # 1. 旋转图像
+    rotated_img = cv2.warpAffine(image, M, (new_w, new_h), flags=cv2.INTER_LINEAR)
+    
+    # 2. 旋转 Mask 并确定裁剪边界
+    if mask is not None:
+        rotated_mask = cv2.warpAffine(mask, M, (new_w, new_h), flags=cv2.INTER_NEAREST, borderValue=0)
+        ys, xs = np.where(rotated_mask > 0)
+        if len(xs) > 0:
+            # 这里的 crop_padding 设为 0 可以最大限度去掉边缘
+            x_min, x_max = max(int(xs.min()) - crop_padding, 0), min(int(xs.max()) + crop_padding + 1, new_w)
+            y_min, y_max = max(int(ys.min()) - crop_padding, 0), min(int(ys.max()) + crop_padding + 1, new_h)
+            
+            # 执行裁剪
+            final_img = rotated_img[y_min:y_max, x_min:x_max]
+            final_mask = rotated_mask[y_min:y_max, x_min:x_max]
+            
+            # 3. 同步处理 NPY
+            final_npy = apply_transform_to_npy(npy_data, M, (new_w, new_h), x_min, y_min, 
+                                               final_img.shape[1], final_img.shape[0])
+            
+            return final_img, final_npy, final_mask
+            
+    return rotated_img, None, None
 def process_map_crop(ref_DSM_path, pose_data, ref_npy_path, name, map_data_pack, paths_pack, ray_area, ray_area_minZ):        # 包含输出路径
     """
     单帧处理函数：只负责计算和裁剪，不负责加载大地图
@@ -110,23 +160,37 @@ def process_map_crop(ref_DSM_path, pose_data, ref_npy_path, name, map_data_pack,
     
     # 3. 执行裁剪 (Crop map)
     # 这一步会把图片保存到硬盘
-    data = generate_ref_map(
-        ref_DSM_path, pose_data,
-        ref_npy_path, geotransform,
-        query_intrinsics_dict, 
-        query_prior_poses_dict, 
-        name, 
-        area_minZ, 
-        dsm_data, 
-        dsm_trans, 
-        dom_data, 
-        ref_rgb_path, 
-        ref_depth_path,
-        ray_area,
-        ray_area_minZ,
-        crop_padding=0, 
-        debug=False
-    )
+    # data = generate_ref_map(
+    #     ref_DSM_path, pose_data,
+    #     ref_npy_path, geotransform,
+    #     query_intrinsics_dict, 
+    #     query_prior_poses_dict, 
+    #     name, 
+    #     area_minZ, 
+    #     dsm_data, 
+    #     dsm_trans, 
+    #     dom_data, 
+    #     ref_rgb_path, 
+    #     ref_depth_path,
+    #     ray_area,
+    #     ray_area_minZ,
+    #     crop_padding=0, 
+    #     debug=False
+    # )
+    data = generate_ref_map(name, query_intrinsics_dict, query_prior_poses_dict, area_minZ, dsm_data, dsm_trans, dom_data, 
+    ref_rgb_path, ref_depth_path, debug=False, crop_vis_save_path=None, test_ratio=None, use_bbox=True)
+
+    # 加载 Stage 1 生成的文件
+    img_aabb = cv2.imread(os.path.join(ref_rgb_path, f"{name}_bbox_dom.jpg"))
+    mask_aabb = cv2.imread(os.path.join(ref_rgb_path, f"{name}_bbox_dom_mask.png"), cv2.IMREAD_GRAYSCALE)
+    npy_aabb = np.load(os.path.join(ref_rgb_path, f"{name}_bbox_dom.npy")) # 注意加载正确路径
+
+    yaw_angle = osg_dict[0]
+
+    # 执行同步变换 (padding设为0以减少边框)
+    final_img, final_npy, final_mask = rotate_all_with_mask(img_aabb, npy_aabb, yaw_angle, mask=mask_aabb, crop_padding=0)
+
+    return final_img, final_npy, final_mask
     # print("✅ process_map_crop Ended! data:", data)
 
 class DualProcessTask:        
@@ -155,7 +219,7 @@ class DualProcessTask:
         self.mul = self.refine_conf['mul']
         # self.estimated_pose = os.path.join(folder_path, 'estimation', 'FPVLoc@'+output_name +'.txt') #'FPVLoc@'+ dataset_name +'.txt'
         # output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth"
-        output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth_angle"
+        output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth_angle_crop_1"
         # output_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/outputs/FPVLoc_depth_weixing"
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
@@ -286,7 +350,7 @@ class DualProcessTask:
             t0 = time.perf_counter()
             tt0 = time.time()
             try:
-                _ = process_map_crop(
+                final_img, final_npy, final_mask = process_map_crop(
                     ref_DSM_path,
                     pose_data, 
                     ref_npy_path, 
@@ -300,24 +364,22 @@ class DualProcessTask:
                 logging.error(f"process_map_crop 失败 name={name}: {exc}")
                 continue
             tt1 = time.time()
-            # print(f"process_map_crop 耗时: {tt1-tt0} 秒")
 
-            img_file = os.path.join(ref_rgb_path, f'{name}_dom.png')
-            npy_file = os.path.join(ref_depth_path, f'{name}_dsm.npy')
-            if (not os.path.exists(img_file)) or (not os.path.exists(npy_file)):
-                logging.error(f"裁剪结果缺失: {img_file} or {npy_file}")
+            if final_img is None or final_npy is None or final_mask is None:
+                logging.error(f"裁剪结果为空 name={name}")
                 continue
-
-            color = cv2.imread(img_file, cv2.IMREAD_COLOR)
-            if color is None:
-                logging.error(f"读取裁剪 RGB 失败: {img_file}")
+            # 使用返回值：final_img 按 OpenCV 为 BGR，转 RGB
+            color = np.asarray(final_img)
+            if color.ndim == 3 and color.shape[-1] == 3:
+                color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
+            points3d = np.asarray(final_npy, dtype=np.float32)
+            # 有效区域以 final_mask 为准（squeeze 避免 (H,W,1) 导致索引错误）
+            valid_mask = np.asarray(final_mask, dtype=bool).squeeze()
+            if valid_mask.ndim != 2 or valid_mask.shape != color.shape[:2] or valid_mask.shape != points3d.shape[:2]:
+                logging.error(f"裁剪结果尺寸不一致 name={name}: img={color.shape}, npy={points3d.shape}, mask={valid_mask.shape}")
                 continue
-            color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)    #作用：将BGR格式转换为RGB格式
-
-            points3d = np.load(npy_file)
-            valid_mask = np.isfinite(points3d).all(axis=-1) & (points3d[..., 2] > 0)    #valid_mask: 有效掩码，用于标识哪些点是有效的
             if not np.any(valid_mask):
-                logging.error(f"裁剪结果无有效3D点: {npy_file}")
+                logging.error(f"裁剪结果无有效区域( mask 全为假) name={name}")
                 continue
 
             # --- 对齐参考尺寸到渲染相机分辨率（保证与 query 一致） ---
@@ -327,14 +389,11 @@ class DualProcessTask:
             for ch in range(3):
                 pts_resized.append(cv2.resize(points3d[..., ch], (target_w, target_h), interpolation=cv2.INTER_LINEAR))
             points3d = np.stack(pts_resized, axis=-1).astype(np.float32)
-            # resize_save_path = os.path.join(self.outputs, f'{name}_1_resized.png')
-            # # 注意：内存中是RGB，OpenCV保存需要BGR，否则颜色错误
-            # cv2.imwrite(resize_save_path, cv2.cvtColor(color, cv2.COLOR_RGB2BGR))
-            # logging.info(f"Saved resized image: {resize_save_path}")
-
-            # padding 到 16 的倍数，使用复制边界避免 0 值；同步处理有效掩码
+            # mask 有效区域同步 resize（最近邻保持二值）
             mask = valid_mask.astype(np.uint8)
             mask = cv2.resize(mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+
+            # padding 到 16 的倍数，使用复制边界；只对 mask 有效区域内的数据有意义
             if self.padding:
                 pad_h = (16 - target_h % 16) % 16
                 pad_w = (16 - target_w % 16) % 16
@@ -348,13 +407,12 @@ class DualProcessTask:
             pad_path = self.outputs
             padded_save_path = os.path.join(pad_path, f'{name}.png')
             cv2.imwrite(padded_save_path, cv2.cvtColor(color, cv2.COLOR_RGB2BGR))
-            # logging.info(f"Saved padded image: {padded_save_path}")
             mask = mask.astype(bool)
 
-            # 预先采样 3D 点（避免后端再随机），只保留有效点
+            # 只在 mask 有效区域内采样 3D 点
             points_valid = points3d[mask]
             if points_valid.shape[0] == 0:
-                logging.error(f"裁剪结果无有效3D点(经过padding/mask后): {npy_file}")
+                logging.error(f"裁剪结果无有效3D点(经过 resize/padding 后 mask 内无点) name={name}")
                 continue
             sample_num = min(500, points_valid.shape[0])
             sel = np.random.choice(points_valid.shape[0], sample_num, replace=False)
