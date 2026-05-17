@@ -1245,7 +1245,7 @@ def get_3D_samples_v3(mkpts_r, depth_mat, T_c2w, camera, euler_angles, translati
         base_translation_wgs84=query_translation,
         max_dx=5.0, dx_step=1.0,  # ECEF X 方向 (米), 设为0表示不撒种子
         max_dy=5.0, dy_step=1.0,  # ECEF Y 方向 (米), 设为0表示不撒种子
-        max_dz=0.0, dz_step=2.0,  # ECEF Z 方向 (米), 设为0表示不撒种子
+        max_dz=0.0, dz_step=0.0,  # ECEF Z 方向 (米), 设为0表示不撒种子
         device=device
     )
     # print(f"角度种子数: {query_euler_angles_batch.shape[0]}, 位置种子数: {translations_ecef_batch.shape[0]}")

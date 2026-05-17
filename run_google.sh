@@ -147,7 +147,7 @@ target_names=(
 # "switzerland_seq12@8@foggy@intensity2@200"
 # "switzerland_seq12@8@night@intensity1@200"
 # "switzerland_seq12@8@sunny@200"
-# "switzerland_seq12@8@rainy@200"
+"switzerland_seq12@8@rainy@200"
 # "switzerland_seq12@8@cloudy@200"
 # "switzerland_seq12@8@sunset@200"
 # "switzerland_seq12@8@foggy@intensity3@500"
@@ -196,7 +196,7 @@ target_names=(
 # "switzerland_seq7@8@sunny@200"
 # "switzerland_seq7@8@cloudy@200" #!
 # "switzerland_seq7@8@sunset@200"
-"switzerland_seq7@8@rainy@200"
+# "switzerland_seq7@8@rainy@200"
 # "switzerland_seq7@8@sunny@500"
 # "switzerland_seq7@8@cloudy@500"  #!
 # "switzerland_seq7@8@rainy@500"

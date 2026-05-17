@@ -337,7 +337,7 @@ class DirectAbsoluteCost2:
         if K is None:
             K = [1920, 1080, 1350.0, 1350.0, 960.0, 540.0]
         _, _, fx, fy, cx, cy = K
-
+    
         if torch.is_tensor(depth):
             depth = float(depth.detach().cpu().reshape(-1)[0].item())
         elif isinstance(depth, np.ndarray):
@@ -680,7 +680,6 @@ class DirectAbsoluteCost2:
         cam_K = None
         if cam_data_q is not None and torch.is_tensor(cam_data_q) and cam_data_q.numel() >= 6:
             cam_K = cam_data_q[0, 0, :6].detach().cpu().tolist()
-
         # -------- Step 1: 参考帧特征与有效 mask --------
         # 在参考帧 2D 点 p2d_r 上插值特征，得到 [1, N, C]
         fp_r, valid_r, _ = self.interpolate_feature_map(f_r, p2d_r)
@@ -785,7 +784,6 @@ class DirectAbsoluteCost2:
                 depth_real = float(gt_depth.reshape(-1)[0])
             else:
                 depth_real = float(gt_depth)
-
             if cam_K is None:
                 cam_K = [1920, 1080, 1350.0, 1350.0, 960.0, 540.0]
             _, _, fx, fy, cx, cy = cam_K

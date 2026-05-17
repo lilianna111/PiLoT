@@ -211,6 +211,7 @@ class DualProcessTask:
         w, h = default_confs['cam_query']['width'], default_confs['cam_query']['height']
         
         raw_query_camera = np.array([w, h, cx, cy, fx, fy])
+        print("raw_query_camera: ", raw_query_camera)
         self.render_camera_osg = raw_query_camera / self.query_resize_ratio
         
         default_confs['cam_query']['params']  = np.array(default_confs['cam_query']['params']) / self.query_resize_ratio
@@ -267,9 +268,9 @@ class DualProcessTask:
         # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84dom.tif"
         # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84dsm.tif"
         # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84npy.npy"
-        ref_DOM_path = "/home/amax/Downloads/wgs84/dom/sw7dom.tif"
-        ref_DSM_path = "/home/amax/Downloads/wgs84/dsm/sw7dsm.tif"
-        ref_npy_path = "/home/amax/Downloads/wgs84/npy/sw7npy.npy"
+        ref_DOM_path = "/home/amax/Downloads/wgs84/dom/sw12dom.tif"
+        ref_DSM_path = "/home/amax/Downloads/wgs84/dsm/sw12dsm.tif"
+        ref_npy_path = "/home/amax/Downloads/wgs84/npy/sw12npy.npy"
         if not os.path.exists(ref_DSM_path):
             raise FileNotFoundError(f"找不到文件: {ref_DSM_path}")
         # 输出路径指向 worker 的 output
@@ -312,8 +313,8 @@ class DualProcessTask:
                 continue
             # 使用返回值：final_img 按 OpenCV 为 BGR，转 RGB
             color = np.asarray(final_img)
-            if color.ndim == 3 and color.shape[-1] == 3:
-                color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
+            # if color.ndim == 3 and color.shape[-1] == 3:
+            #     color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
             points3d = np.asarray(final_npy, dtype=np.float32)
             # 有效区域以 final_mask 为准（squeeze 避免 (H,W,1) 导致索引错误）
             valid_mask = np.asarray(final_mask, dtype=bool).squeeze()
@@ -478,7 +479,7 @@ class DualProcessTask:
             t0 = time.time()
             # 2) 调用定位
             # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84dsm.tif"
-            ref_DSM_path = "/home/amax/Downloads/wgs84/dsm/sw7dsm.tif"
+            ref_DSM_path = "/home/amax/Downloads/wgs84/dsm/sw12dsm.tif"
             # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
             if idx < len(gt_depth_list):
                 gt_depth = gt_depth_list[idx]
@@ -607,6 +608,7 @@ class DualProcessTask:
         # 3. 直接调用处理函数
         # 注意：mkpts_r 传 None，因为我们不需要 2D 像素坐标来反投影了
         # depth_mat 参数这里实际上传入的是 3D 点集
+        print("self.render_camera: ", self.render_camera)
         Points_3D_ECEF, T_render_in_ECEF_w2c_modified, T_initial_pose_candidates, dd, p2d_r_filtered, render_T_ecef = get_3D_samples_v3(
             mkpts_r=p2d_r_input, 
             depth_mat=points_3d, 
