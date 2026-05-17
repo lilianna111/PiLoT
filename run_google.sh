@@ -230,7 +230,7 @@ target_names=(
 # ==== 从 txt 中读取 init_euler 和 init_trans ====
 read_pose_from_file() {
   local name="$1"
-  local pose_file="/media/ubuntu/PS2000/poses/${name}.txt"
+  local pose_file="/media/amax/PS2000/Test/poses/${name}.txt"
   if [[ ! -f "$pose_file" ]]; then
     echo "❌ 找不到 pose 文件: $pose_file"
     return 1
@@ -274,8 +274,8 @@ for target_name in "${target_names[@]}"; do
     echo "trans : $trans"
 
     echo "--- FPVLoc localization"
-    python /home/ubuntu/Documents/code/github/FPV/FPV-Test-512-cuda/main.py \
-      --config "/home/ubuntu/Documents/code/github/FPV/FPV-Test-512-cuda/configs/google.yaml" \
+    python /home/amax/Documents/code/PiLoT0509/PiLoT/PiLoT/main.py \
+      --config "/home/amax/Documents/code/PiLoT0509/PiLoT/PiLoT/configs/google.yaml" \
       --init_euler "$euler" \
       --init_trans "$trans" \
       --name "$target_name"

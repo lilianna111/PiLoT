@@ -376,7 +376,7 @@ class DirectAbsoluteCost2:
         self,
         wgs84_points: list,
         dsm_path: str,
-        proj_crs: str = "EPSG:4547",
+        proj_crs: str = "EPSG:4326",
         use_gpu: bool = False,
     ) -> list:
         # Query DSM heights by lon/lat from WGS84 points using bilinear interpolation.
@@ -407,12 +407,22 @@ class DirectAbsoluteCost2:
             max_y_proj = y_origin
             min_y_proj = y_origin + rows * y_pixel_size
 
-            transformer_back = pyproj.Transformer.from_crs(proj_crs, "EPSG:4326", always_xy=True)
-            corner_x = np.array([min_x_proj, max_x_proj, min_x_proj, max_x_proj])
-            corner_y = np.array([min_y_proj, min_y_proj, max_y_proj, max_y_proj])
-            corner_lon, corner_lat = transformer_back.transform(corner_x, corner_y)
-            lon_min, lon_max = float(np.min(corner_lon)), float(np.max(corner_lon))
-            lat_min, lat_max = float(np.min(corner_lat)), float(np.max(corner_lat))
+            if proj_crs == "EPSG:4326":
+                lon_min = float(min(min_x_proj, max_x_proj))
+                lon_max = float(max(min_x_proj, max_x_proj))
+                lat_min = float(min(min_y_proj, max_y_proj))
+                lat_max = float(max(min_y_proj, max_y_proj))
+                transformer_wgs84_to_proj = None
+            else:
+                transformer_back = pyproj.Transformer.from_crs(proj_crs, "EPSG:4326", always_xy=True)
+                corner_x = np.array([min_x_proj, max_x_proj, min_x_proj, max_x_proj])
+                corner_y = np.array([min_y_proj, min_y_proj, max_y_proj, max_y_proj])
+                corner_lon, corner_lat = transformer_back.transform(corner_x, corner_y)
+                lon_min, lon_max = float(np.min(corner_lon)), float(np.max(corner_lon))
+                lat_min, lat_max = float(np.min(corner_lat)), float(np.max(corner_lat))
+                transformer_wgs84_to_proj = pyproj.Transformer.from_crs(
+                    "EPSG:4326", proj_crs, always_xy=True
+                )
 
             cache = {
                 "area": area,
@@ -424,9 +434,7 @@ class DirectAbsoluteCost2:
                 "lon_max": lon_max,
                 "lat_min": lat_min,
                 "lat_max": lat_max,
-                "transformer_wgs84_to_proj": pyproj.Transformer.from_crs(
-                    "EPSG:4326", proj_crs, always_xy=True
-                ),
+                "transformer_wgs84_to_proj": transformer_wgs84_to_proj,
             }
             self._dsm_cache[dsm_path] = cache
 
@@ -445,7 +453,6 @@ class DirectAbsoluteCost2:
                 }
                 cache["gpu"] = gpu_cache
 
-            # 先将WGS84转换为投影坐标系（EPSG:4547）
             transformer = cache["transformer_wgs84_to_proj"]
             geotransform = cache["geotransform"]
             x_origin = geotransform[0]
@@ -457,8 +464,10 @@ class DirectAbsoluteCost2:
             points_array = np.asarray(wgs84_points, dtype=np.float64)
             lons = points_array[:, 0]
             lats = points_array[:, 1]
-            # WGS84 -> EPSG:4547投影坐标
-            x_proj, y_proj = transformer.transform(lons, lats)
+            if proj_crs == "EPSG:4326":
+                x_proj, y_proj = lons, lats
+            else:
+                x_proj, y_proj = transformer.transform(lons, lats)
             
             # 投影坐标 -> 像素坐标
             col_float = (x_proj - x_origin) / x_pixel_size
@@ -495,7 +504,10 @@ class DirectAbsoluteCost2:
         points_array = np.asarray(wgs84_points, dtype=np.float64)
         lons = points_array[:, 0]
         lats = points_array[:, 1]
-        x_proj, y_proj = transformer.transform(lons, lats)
+        if proj_crs == "EPSG:4326":
+            x_proj, y_proj = lons, lats
+        else:
+            x_proj, y_proj = transformer.transform(lons, lats)
         col_float = (x_proj - x_origin) / x_pixel_size
         row_float = (y_proj - y_origin) / y_pixel_size
 

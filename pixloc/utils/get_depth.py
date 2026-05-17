@@ -1220,7 +1220,7 @@ def get_3D_samples_v3(mkpts_r, depth_mat, T_c2w, camera, euler_angles, translati
     '''
     核心功能：
     1. 生成 Query 的初始候选位姿 (generate_rotvecs...)
-    2. 对传入的 3D 点做坐标系转换 (EPSG:4547 -> ECEF)
+    2. 对传入的 3D 点做坐标系转换，或在点已是 ECEF 时直接使用
     3. 对 3D 点和位姿做去中心化处理 (-origin, -dd)
     '''
     # print("euler_angles: ", euler_angles)
@@ -1327,15 +1327,30 @@ def get_3D_samples_v3(mkpts_r, depth_mat, T_c2w, camera, euler_angles, translati
             print("Warning: No valid 3D points in get_3D_samples_v3")
             Points_3D_ECEF = torch.empty((0, 3), device=device)
         else:
-            # 坐标转换: EPSG:4547 (投影坐标) -> EPSG:4978 (ECEF)
-            # 注意：pyproj 运行在 CPU 上，需要先转 numpy
-            transformer_4547_to_4978 = pyproj.Transformer.from_crs("EPSG:4547", "EPSG:4978", always_xy=True)
-            x_np = points3d[:, 0].detach().cpu().numpy()
-            y_np = points3d[:, 1].detach().cpu().numpy()
-            z_np = points3d[:, 2].detach().cpu().numpy()
-            
-            X, Y, Z = transformer_4547_to_4978.transform(x_np, y_np, z_np)
-            Points_3D_ECEF = torch.tensor(np.stack([X, Y, Z], axis=1), device=device, dtype=torch.float32)
+            # 兼容两种输入：
+            # 1) 旧流程传入 EPSG:4547 点云，需要转到 ECEF
+            # 2) 新的 4326 crop 流程传入的 point3d 已经是 ECEF，直接使用
+            points3d_np = points3d.detach().cpu().numpy()
+            norms = np.linalg.norm(points3d_np, axis=1)
+            finite_norms = norms[np.isfinite(norms)]
+            looks_like_ecef = (
+                finite_norms.size > 0
+                and float(np.median(finite_norms)) > 6.0e6
+                and float(np.median(finite_norms)) < 7.0e6
+            )
+
+            if looks_like_ecef:
+                Points_3D_ECEF = points3d
+            else:
+                # 坐标转换: EPSG:4547 (投影坐标) -> EPSG:4978 (ECEF)
+                # 注意：pyproj 运行在 CPU 上，需要先转 numpy
+                transformer_4547_to_4978 = pyproj.Transformer.from_crs("EPSG:4547", "EPSG:4978", always_xy=True)
+                x_np = points3d_np[:, 0]
+                y_np = points3d_np[:, 1]
+                z_np = points3d_np[:, 2]
+
+                X, Y, Z = transformer_4547_to_4978.transform(x_np, y_np, z_np)
+                Points_3D_ECEF = torch.tensor(np.stack([X, Y, Z], axis=1), device=device, dtype=torch.float32)
             
     else:
         # 旧逻辑：深度图反投影 (如果 mkpts_r 为 None 这里会报错，但现在的流程不会进这里)

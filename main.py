@@ -25,11 +25,15 @@ import copy
 import logging
 import torch
 from multiprocessing import Process, Queue, Event
-from pixloc.crop.transform_colmap import transform_colmap_pose_intrinsic
-from pixloc.crop.proj2map import generate_ref_map
-from pixloc.crop.utils import read_DSM_config
+from crop_zc.pipeline import (
+    apply_white_mask_to_dom_crop,
+    create_polygon_mask,
+    crop_dsm_dom_angle,
+    load_map_data,
+    rotate_all_with_mask,
+    transform_pose_to_camera,
+)
 import torch.nn.functional as F
-import rasterio
 
 logging.basicConfig(
     level=logging.INFO,
@@ -97,101 +101,47 @@ def load_poses(pose_file, origin = None):
                 pose_dict[name]['T_w2c'] = render_T_w2c.to_flat()
     return pose_dict
 
-# --- 核心函数：支持 NPY 的同步旋转与裁剪 ---
-
-def apply_transform_to_npy(npy_data, M, new_size, x_min, y_min, target_w, target_h):
-    """
-    对 (H, W, 3) 的 NPY 数据进行旋转和裁剪，保持与图像像素对齐
-    """
-    # 1. 旋转 (使用 INTER_NEAREST 保证坐标数值不被插值改变)
-    rotated_npy = cv2.warpAffine(npy_data, M, new_size, flags=cv2.INTER_NEAREST, borderValue=0)
-    # 2. 裁剪
-    cropped_npy = rotated_npy[y_min:y_min + target_h, x_min:x_min + target_w]
-    return cropped_npy
-
-def rotate_all_with_mask(image, npy_data, angle, mask=None, crop_padding=0):
-    """
-    同步旋转图像、NPY 和 Mask，并根据有效区域裁边
-    """
-    h, w = image.shape[:2]
-    center = (w // 2, h // 2)
-    new_w = int(h * abs(np.sin(np.radians(angle))) + w * abs(np.cos(np.radians(angle))))
-    new_h = int(w * abs(np.sin(np.radians(angle))) + h * abs(np.cos(np.radians(angle))))
-    
-    # 构造旋转矩阵
-    M = cv2.getRotationMatrix2D(center, angle, 1.0)
-    M[0, 2] += (new_w - w) // 2
-    M[1, 2] += (new_h - h) // 2
-    
-    # 1. 旋转图像
-    rotated_img = cv2.warpAffine(image, M, (new_w, new_h), flags=cv2.INTER_LINEAR)
-    
-    # 2. 旋转 Mask 并确定裁剪边界
-    if mask is not None:
-        rotated_mask = cv2.warpAffine(mask, M, (new_w, new_h), flags=cv2.INTER_NEAREST, borderValue=0)
-        ys, xs = np.where(rotated_mask > 0)
-        if len(xs) > 0:
-            # 这里的 crop_padding 设为 0 可以最大限度去掉边缘
-            x_min, x_max = max(int(xs.min()) - crop_padding, 0), min(int(xs.max()) + crop_padding + 1, new_w)
-            y_min, y_max = max(int(ys.min()) - crop_padding, 0), min(int(ys.max()) + crop_padding + 1, new_h)
-            
-            # 执行裁剪
-            final_img = rotated_img[y_min:y_max, x_min:x_max]
-            final_mask = rotated_mask[y_min:y_max, x_min:x_max]
-            
-            # 3. 同步处理 NPY
-            final_npy = apply_transform_to_npy(npy_data, M, (new_w, new_h), x_min, y_min, 
-                                               final_img.shape[1], final_img.shape[0])
-            
-            return final_img, final_npy, final_mask
-            
-    return rotated_img, None, None
-def process_map_crop(ref_DSM_path, pose_data, ref_npy_path, name, map_data_pack, paths_pack, ray_area, ray_area_minZ):        # 包含输出路径
+def process_map_crop(pose_data, map_data_pack):
     """
     单帧处理函数：只负责计算和裁剪，不负责加载大地图
     """
+    dsm_data, dsm_trans, dom_data, area_min_z = map_data_pack
+    pose_w2c, intrinsics_matrix, yaw_angle = transform_pose_to_camera(pose_data)
 
-    # 1. 解包地图数据 (这些数据在内存里，很快)
-    geotransform, area, area_minZ, dsm_data, dsm_trans, dom_data = map_data_pack
-    ref_rgb_path, ref_depth_path = paths_pack
+    width = int(round(intrinsics_matrix[0, 2] * 2))
+    height = int(round(intrinsics_matrix[1, 2] * 2))
+    image_points = [(0, 0), (width - 1, 0), (width - 1, height - 1), (0, height - 1)]
+    center_point = (width // 2, height // 2)
 
-    # 2. 坐标转换 (Read prior pose and intrinsic)
-    query_prior_poses_dict, query_intrinsics_dict, q_intrinsics_info, osg_dict = transform_colmap_pose_intrinsic(pose_data)
-    
-    # 3. 执行裁剪 (Crop map)
-    # 这一步会把图片保存到硬盘
-    # data = generate_ref_map(
-    #     ref_DSM_path, pose_data,
-    #     ref_npy_path, geotransform,
-    #     query_intrinsics_dict, 
-    #     query_prior_poses_dict, 
-    #     name, 
-    #     area_minZ, 
-    #     dsm_data, 
-    #     dsm_trans, 
-    #     dom_data, 
-    #     ref_rgb_path, 
-    #     ref_depth_path,
-    #     ray_area,
-    #     ray_area_minZ,
-    #     crop_padding=0, 
-    #     debug=False
-    # )
-    data = generate_ref_map(name, query_intrinsics_dict, query_prior_poses_dict, area_minZ, dsm_data, dsm_trans, dom_data, 
-    ref_rgb_path, ref_depth_path, debug=False, crop_vis_save_path=None, test_ratio=None, use_bbox=True)
+    dom_crop, point_3d_crop, rotated_rect_vertices_relative = crop_dsm_dom_angle(
+        dom_data,
+        dsm_data,
+        dsm_trans,
+        intrinsics_matrix,
+        pose_w2c,
+        image_points,
+        center_point,
+        area_min_z,
+    )
 
-    # 加载 Stage 1 生成的文件
-    img_aabb = cv2.imread(os.path.join(ref_rgb_path, f"{name}_bbox_dom.jpg"))
-    mask_aabb = cv2.imread(os.path.join(ref_rgb_path, f"{name}_bbox_dom_mask.png"), cv2.IMREAD_GRAYSCALE)
-    npy_aabb = np.load(os.path.join(ref_rgb_path, f"{name}_bbox_dom.npy")) # 注意加载正确路径
+    ref_h = dom_crop.shape[1]
+    ref_w = dom_crop.shape[2] if dom_crop.ndim == 3 else dom_crop.shape[1]
+    crop_mask = create_polygon_mask((ref_h, ref_w), rotated_rect_vertices_relative)
+    dom_crop_masked = apply_white_mask_to_dom_crop(dom_crop, crop_mask)
 
-    yaw_angle = osg_dict[0]
+    stage1_dom = np.clip(dom_crop_masked, 0, 255).astype(np.uint8)
+    if stage1_dom.ndim == 3 and stage1_dom.shape[0] == 3:
+        stage1_dom = np.transpose(stage1_dom, (1, 2, 0))
 
-    # 执行同步变换 (padding设为0以减少边框)
-    final_img, final_npy, final_mask = rotate_all_with_mask(img_aabb, npy_aabb, yaw_angle, mask=mask_aabb, crop_padding=0)
+    final_img, final_npy, final_mask = rotate_all_with_mask(
+        stage1_dom,
+        point_3d_crop,
+        float(yaw_angle),
+        mask=crop_mask,
+        crop_padding=0,
+    )
 
     return final_img, final_npy, final_mask
-    # print("✅ process_map_crop Ended! data:", data)
 
 class DualProcessTask:        
     def __init__(self, config, init_euler = None, init_trans = None, name = None):
@@ -224,8 +174,10 @@ class DualProcessTask:
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
         pre_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/output/test"
-        depth_txt_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/depth_1"
-        angle_txt_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/angle"
+        # depth_txt_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/depth_1"
+        depth_txt_folder = "/media/amax/PS2000/Test/depth_pose"
+        angle_txt_folder = "/media/amax/PS2000/Test/angle"
+        # angle_txt_folder = "/media/amax/AE0E2AFD0E2ABE69/datasets/angle"
         # output_folder = "outputs"
         self.outputs = os.path.join(output_folder, output_name)
         self.pre_path = os.path.join(pre_path, output_name)
@@ -309,23 +261,22 @@ class DualProcessTask:
         # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/hangtianDOM.tif"
         # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/feicuiwan/feicuiwan/fcw_hangtian_DSM.tif"
         # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.5/0.5/feicuiwan_mix.npy"
-        ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_ortho_merge.tif"
-        ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
-        ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3.npy"
+        # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_ortho_merge.tif"
+        # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
+        # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3.npy"
+        # ref_DOM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84dom.tif"
+        # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84dsm.tif"
+        # ref_npy_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84npy.npy"
+        ref_DOM_path = "/home/amax/Downloads/wgs84/dom/sw7dom.tif"
+        ref_DSM_path = "/home/amax/Downloads/wgs84/dsm/sw7dsm.tif"
+        ref_npy_path = "/home/amax/Downloads/wgs84/npy/sw7npy.npy"
         if not os.path.exists(ref_DSM_path):
             raise FileNotFoundError(f"找不到文件: {ref_DSM_path}")
         # 输出路径指向 worker 的 output
         
-        ref_rgb_path = self.pre_path
-        ref_depth_path = self.pre_path
-        paths_pack = (ref_rgb_path, ref_depth_path)
-
         # === 2. 初始化地图 (只做一次) ===
         logging.info(f"Loading Map from {ref_DOM_path}...")
-        map_data_pack = read_DSM_config(ref_DSM_path, ref_DOM_path, ref_npy_path)
-        ray_area = np.load(ref_npy_path)
-        ray_area_minZ = np.ma.masked_values(ray_area, -9999).min()
-        print("ray_area_minZ: ", ray_area_minZ)
+        map_data_pack = load_map_data(ref_DSM_path, ref_DOM_path, ref_npy_path)
         logging.info("Map Loaded Successfully.")
 
         idx = 0
@@ -350,16 +301,7 @@ class DualProcessTask:
             t0 = time.perf_counter()
             tt0 = time.time()
             try:
-                final_img, final_npy, final_mask = process_map_crop(
-                    ref_DSM_path,
-                    pose_data, 
-                    ref_npy_path, 
-                    name, 
-                    map_data_pack, 
-                    paths_pack,
-                    ray_area,
-                    ray_area_minZ
-                )
+                final_img, final_npy, final_mask = process_map_crop(pose_data, map_data_pack)
             except Exception as exc:
                 logging.error(f"process_map_crop 失败 name={name}: {exc}")
                 continue
@@ -535,7 +477,9 @@ class DualProcessTask:
             # print("P3d: ", P3d)
             t0 = time.time()
             # 2) 调用定位
-            ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
+            # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/wgs84dsm.tif"
+            ref_DSM_path = "/home/amax/Downloads/wgs84/dsm/sw7dsm.tif"
+            # ref_DSM_path = "/media/amax/AE0E2AFD0E2ABE69/datasets/DSM/0.3/0.3/DSM0.3_DSM_merge.tif"
             if idx < len(gt_depth_list):
                 gt_depth = gt_depth_list[idx]
                 # print(f"idx: {idx} ; gt_depth: {gt_depth}")
@@ -751,9 +695,3 @@ if __name__ == "__main__":
     dual_task.run()
     dual_task.eval()
     
-
-
-
-
-
-

@@ -34,7 +34,7 @@ default_confs:
       average_observations: false
       do_pose_approximation: true
   from_render_test:
-    checkpoint: "/mnt/sda/MapScape/Pretrained_model/model@mapscape@512_384@fourier.ckpt"
+    checkpoint: "/media/amax/PS2000/model_last.ckpt"
 
     refinement:  
       num_dbs: 3
@@ -94,7 +94,7 @@ default_confs:
     # width: 256
     # height: 144
     # params: [309.013, 309.013, 128, 72]
-  dataset_path: "/mnt/sda/MapScape/query"
+  dataset_path: "/media/amax/PS2000/Test"
   dataset_name: "USA_seq8@8@sunny@500"
   output_name: "USA_seq8@8@sunny@500"
   use_kf: false
@@ -141,7 +141,7 @@ default_confs:
       average_observations: false
       do_pose_approximation: true
   from_render_test:
-    checkpoint: "/mnt/sda/MapScape/Pretrained_model/model@mapscape@512_384@fourier.ckpt"
+    checkpoint: "/media/amax/PS2000/model_last.ckpt"
 
     refinement:  
       num_dbs: 3
@@ -206,7 +206,7 @@ default_confs:
     # height: 144
     # params: [309.013, 309.013, 128, 72]
     distortion: []
-  dataset_path: "/media/ubuntu/PS2000/"
+  dataset_path: "/media/amax/PS2000/Test/"
   dataset_name: "USA_seq8@8@sunny@500"
   output_name: "USA_seq8@8@sunny@500"
   use_kf: false

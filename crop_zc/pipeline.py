@@ -206,6 +206,90 @@ def geo_coords_to_dsm_index(lon: float, lat: float, transform) -> tuple[int, int
     return int(row), int(col)
 
 
+def calculate_polygon_area(polygon: Sequence[Sequence[float]]) -> float:
+    if len(polygon) < 3:
+        return 0.0
+    pts = np.asarray(polygon, dtype=np.float64)
+    x = pts[:, 0]
+    y = pts[:, 1]
+    return 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def clip_line_to_rect(
+    p1: Sequence[float], p2: Sequence[float], rect: Sequence[float]
+) -> list[tuple[float, float]]:
+    x1, y1 = p1
+    x2, y2 = p2
+    x_min, y_min, x_max, y_max = rect
+    points = []
+    dx = x2 - x1
+    dy = y2 - y1
+
+    if abs(dx) > 1e-9:
+        for x_bound in [x_min, x_max]:
+            t = (x_bound - x1) / dx
+            if 0 <= t <= 1:
+                y = y1 + t * dy
+                if y_min <= y <= y_max:
+                    points.append((x_bound, y))
+
+    if abs(dy) > 1e-9:
+        for y_bound in [y_min, y_max]:
+            t = (y_bound - y1) / dy
+            if 0 <= t <= 1:
+                x = x1 + t * dx
+                if x_min <= x <= x_max:
+                    points.append((x, y_bound))
+
+    if x_min <= x1 <= x_max and y_min <= y1 <= y_max:
+        points.append((x1, y1))
+    if x_min <= x2 <= x_max and y_min <= y2 <= y_max:
+        points.append((x2, y2))
+
+    if len(points) == 0:
+        return []
+    if len(points) == 1:
+        return [points[0]]
+
+    def dist_to_p1(p: tuple[float, float]) -> float:
+        return ((p[0] - x1) ** 2 + (p[1] - y1) ** 2) ** 0.5
+
+    sorted_points = sorted(set(points), key=dist_to_p1)
+    if len(sorted_points) >= 2:
+        return [sorted_points[0], sorted_points[-1]]
+    return sorted_points
+
+
+def clip_polygon_to_rect(
+    polygon: Sequence[Sequence[float]], rect: Sequence[float]
+) -> list[tuple[float, float]]:
+    if len(polygon) == 0:
+        return []
+
+    clipped_points = []
+    n = len(polygon)
+    for i in range(n):
+        p1 = polygon[i]
+        p2 = polygon[(i + 1) % n]
+        clipped_edge = clip_line_to_rect(p1, p2, rect)
+        for p in clipped_edge:
+            if len(clipped_points) == 0 or clipped_points[-1] != p:
+                clipped_points.append(p)
+
+    if len(clipped_points) > 1 and clipped_points[0] == clipped_points[-1]:
+        clipped_points = clipped_points[:-1]
+    return clipped_points
+
+
+def calculate_polygon_rect_intersection_area(
+    polygon: Sequence[Sequence[float]], rect: Sequence[float]
+) -> float:
+    clipped_polygon = clip_polygon_to_rect(polygon, rect)
+    if len(clipped_polygon) < 3:
+        return 0.0
+    return calculate_polygon_area(clipped_polygon)
+
+
 def ecef_points_to_local_enu_xy(
     points_ecef: np.ndarray, origin_ecef: Optional[np.ndarray] = None
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -259,24 +343,39 @@ def find_short_parallel_edge(
 
 def build_rotated_rectangle_from_center_and_edge(
     center_world: Sequence[float],
-    edge_length_along_short_direction: float,
-    short_edge_direction: Sequence[float],
-    image_aspect_ratio: float,
+    short_edge_start: Sequence[float],
+    short_edge_end: Sequence[float],
 ) -> list[np.ndarray]:
     center_world = np.asarray(center_world, dtype=np.float64)
     center_xy, origin_ecef = ecef_points_to_local_enu_xy(center_world, origin_ecef=center_world)
     center_xy = center_xy[0]
 
-    width_along_u = float(edge_length_along_short_direction)
-    image_aspect_ratio = image_aspect_ratio if image_aspect_ratio > 0 else 1.0
-    height_along_v = width_along_u / image_aspect_ratio
+    edge_pts_ecef = np.stack(
+        [np.asarray(short_edge_start, dtype=np.float64), np.asarray(short_edge_end, dtype=np.float64)],
+        axis=0,
+    )
+    edge_pts_xy, _ = ecef_points_to_local_enu_xy(edge_pts_ecef, origin_ecef=center_world)
+    p_start = edge_pts_xy[0]
+    p_end = edge_pts_xy[1]
 
-    u = np.array(short_edge_direction, dtype=np.float64)
-    u = u / np.linalg.norm(u) if np.linalg.norm(u) > 1e-12 else np.array([1.0, 0.0], dtype=np.float64)
+    short_edge_midpoint = (p_start + p_end) / 2.0
+    edge_vector = p_end - p_start
+    edge_length = np.linalg.norm(edge_vector)
+    if edge_length == 0:
+        edge_length = 1.0
+        u = np.array([1.0, 0.0], dtype=np.float64)
+    else:
+        u = edge_vector / edge_length
     v = np.array([-u[1], u[0]], dtype=np.float64)
 
-    half_u = width_along_u / 2.0
-    half_v = height_along_v / 2.0
+    center_offset = center_xy - short_edge_midpoint
+    perpendicular_distance = np.dot(center_offset, v)
+    other_edge_length = abs(perpendicular_distance) * 2.0
+
+    half_u = edge_length / 2.0
+    half_v = other_edge_length / 2.0
+    if perpendicular_distance < 0:
+        v = -v
     rect_enu = [
         center_xy + half_u * u + half_v * v,
         center_xy + half_u * u - half_v * v,
@@ -336,6 +435,8 @@ def crop_dsm_dom_angle(
     image_points: Sequence[tuple[int, int]],
     center_point: tuple[int, int],
     area_min_z: float,
+    crop_padding: int = 10,
+    target_ratio: Optional[float] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     world_points = []
     dsm_indices = []
@@ -345,32 +446,102 @@ def crop_dsm_dom_angle(
         lon_i, lat_i, _ = ecef_to_lonlatalt(*xyz)
         dsm_indices.append(geo_coords_to_dsm_index(lon_i, lat_i, dsm_transform))
 
-    center_xyz = pixel_to_world(intrinsics, pose_w2c, center_point, target_z=area_min_z)
-    result = find_short_parallel_edge(world_points)
-    if result is None:
-        raise RuntimeError("Could not infer the short-edge direction from projected corners.")
-
-    short_len, short_dir, _, _, _ = result
-    width = intrinsics[0, 2] * 2
-    height = intrinsics[1, 2] * 2
-    rect_vertices_ecef = build_rotated_rectangle_from_center_and_edge(
-        center_xyz,
-        edge_length_along_short_direction=short_len,
-        short_edge_direction=short_dir,
-        image_aspect_ratio=width / height,
-    )
-
-    rect_indices = []
-    for vertex in rect_vertices_ecef:
-        lon_v, lat_v, _ = ecef_to_lonlatalt(*vertex)
-        rect_indices.append(geo_coords_to_dsm_index(lon_v, lat_v, dsm_transform))
-
-    rows, cols = zip(*rect_indices)
+    rows, cols = zip(*dsm_indices)
     dsm_height, dsm_width = dsm_data.shape
-    row_min = max(min(rows), 0)
-    row_max = min(max(rows), dsm_height)
-    col_min = max(min(cols), 0)
-    col_max = min(max(cols), dsm_width)
+    rotated_rect_vertices_relative = None
+
+    if target_ratio is None:
+        result = find_short_parallel_edge(world_points, parallel_threshold=0.15)
+        if result is None:
+            row_min = max(min(rows), 0)
+            row_max = min(max(rows), dsm_height)
+            col_min = max(min(cols), 0)
+            col_max = min(max(cols), dsm_width)
+        else:
+            _, _, start_idx, end_idx, _ = result
+            center_xyz = pixel_to_world(intrinsics, pose_w2c, center_point, target_z=area_min_z)
+            rect_vertices_ecef = build_rotated_rectangle_from_center_and_edge(
+                center_xyz,
+                world_points[start_idx],
+                world_points[end_idx],
+            )
+
+            rect_indices = []
+            for vertex in rect_vertices_ecef:
+                lon_v, lat_v, _ = ecef_to_lonlatalt(*vertex)
+                rect_indices.append(geo_coords_to_dsm_index(lon_v, lat_v, dsm_transform))
+
+            rect_rows, rect_cols = zip(*rect_indices)
+            row_min = max(min(rect_rows), 0)
+            row_max = min(max(rect_rows), dsm_height)
+            col_min = max(min(rect_cols), 0)
+            col_max = min(max(rect_cols), dsm_width)
+            rotated_rect_vertices_relative = np.array(
+                [[col_v - col_min, row_v - row_min] for row_v, col_v in rect_indices],
+                dtype=np.int32,
+            )
+    else:
+        row_min_raw = max(min(rows), 0)
+        row_max_raw = min(max(rows), dsm_height)
+        col_min_raw = max(min(cols), 0)
+        col_max_raw = min(max(cols), dsm_width)
+
+        bbox_width = col_max_raw - col_min_raw
+        bbox_height = row_max_raw - row_min_raw
+        bbox_area = bbox_width * bbox_height
+        if bbox_width <= 0 or bbox_height <= 0:
+            bbox_width = max(bbox_width, 1)
+            bbox_height = max(bbox_height, 1)
+            bbox_area = bbox_width * bbox_height
+
+        trapezoid_polygon = [(col, row) for row, col in dsm_indices]
+        dsm_map_rect = (0, 0, dsm_width, dsm_height)
+        trapezoid_area = calculate_polygon_rect_intersection_area(
+            trapezoid_polygon, dsm_map_rect
+        )
+
+        scale_factor = (
+            np.sqrt(trapezoid_area / (bbox_area * target_ratio))
+            if bbox_area > 0 and trapezoid_area > 0
+            else 1.0
+        )
+        if scale_factor < 1.0:
+            col_min = col_min_raw
+            col_max = col_max_raw
+            row_min = row_min_raw
+            row_max = row_max_raw
+        else:
+            final_width = int(round(bbox_width * scale_factor))
+            final_height = int(round(bbox_height * scale_factor))
+            width_expand = final_width - bbox_width
+            height_expand = final_height - bbox_height
+
+            left_expand = int(width_expand / 2)
+            right_expand = int(width_expand / 2)
+            top_expand = int(height_expand / 2)
+            bottom_expand = int(height_expand / 2)
+
+            col_min = int(col_min_raw - left_expand)
+            col_max = int(col_max_raw + right_expand)
+            row_min = int(row_min_raw - top_expand)
+            row_max = int(row_max_raw + bottom_expand)
+
+            if col_min < 0:
+                overflow_left = -col_min
+                col_min = 0
+                col_max = min(col_max + overflow_left, dsm_width)
+            if col_max > dsm_width:
+                overflow_right = col_max - dsm_width
+                col_max = dsm_width
+                col_min = max(0, col_min - overflow_right)
+            if row_min < 0:
+                overflow_top = -row_min
+                row_min = 0
+                row_max = min(row_max + overflow_top, dsm_height)
+            if row_max > dsm_height:
+                overflow_bottom = row_max - dsm_height
+                row_max = dsm_height
+                row_min = max(0, row_min - overflow_bottom)
 
     if row_max <= row_min or col_max <= col_min:
         raise RuntimeError("Computed crop area is empty.")
@@ -389,10 +560,8 @@ def crop_dsm_dom_angle(
         zz = zz_fixed
 
     points_3d = build_ecef_grid_from_geo(xs, ys, np.nan_to_num(zz, nan=area_min_z))
-    rotated_rect_vertices_relative = np.array(
-        [[col_v - col_min, row_v - row_min] for row_v, col_v in rect_indices],
-        dtype=np.int32,
-    )
+    if rotated_rect_vertices_relative is None:
+        rotated_rect_vertices_relative = np.array([], dtype=np.int32)
     return dom_crop, points_3d, rotated_rect_vertices_relative
 
 
@@ -421,7 +590,7 @@ def rotate_all_with_mask(
     angle: float,
     mask: np.ndarray,
     crop_padding: int = 0,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     h, w = image.shape[:2]
     center = (w // 2, h // 2)
     angle_rad = np.radians(angle)
@@ -443,7 +612,7 @@ def rotate_all_with_mask(
 
     ys, xs = np.where(rotated_mask > 0)
     if len(xs) == 0:
-        return image, point_3d
+        return image, point_3d, mask
 
     x_min = max(int(xs.min()) - crop_padding, 0)
     x_max = min(int(xs.max()) + crop_padding + 1, new_w)
@@ -460,7 +629,8 @@ def rotate_all_with_mask(
         final_img.shape[1],
         final_img.shape[0],
     )
-    return final_img, final_point_3d
+    final_mask = rotated_mask[y_min:y_max, x_min:x_max]
+    return final_img, final_point_3d, final_mask
 
 
 def crop_map_with_pose(
@@ -505,7 +675,7 @@ def crop_map_with_pose(
     if stage1_dom.ndim == 3 and stage1_dom.shape[0] == 3:
         stage1_dom = np.transpose(stage1_dom, (1, 2, 0))
 
-    final_dom, final_point_3d = rotate_all_with_mask(
+    final_dom, final_point_3d, _ = rotate_all_with_mask(
         stage1_dom,
         point_3d_crop,
         float(yaw_angle),
